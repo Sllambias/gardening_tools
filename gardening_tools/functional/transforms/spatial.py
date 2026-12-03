@@ -307,8 +307,68 @@ def torch_spatial(
         )
         return _restore(image_patch, orig_ndim), _restore(label_patch, orig_ndim)
 
-    coords = torch_create_zero_centered_coordinate_matrix(patch_size).to(device, dtype)
-    if apply_deform:
+    if not apply_deform:
+        if ndim not in (2, 3):
+            raise ValueError("Only 2D and 3D supported")
+
+        rot = torch.eye(ndim, device=device, dtype=torch.float32)
+        if apply_rot:
+            if ndim == 2:
+                rot = rot @ torch.from_numpy(Rz2D(z_rot)).to(device=device, dtype=torch.float32)
+            else:
+                if torch.rand(1) < p_rot_per_axis:
+                    rot = rot @ torch.from_numpy(Rx(x_rot)).to(device=device, dtype=torch.float32)
+                if torch.rand(1) < p_rot_per_axis:
+                    rot = rot @ torch.from_numpy(Ry(y_rot)).to(device=device, dtype=torch.float32)
+                if torch.rand(1) < p_rot_per_axis:
+                    rot = rot @ torch.from_numpy(Rz(z_rot)).to(device=device, dtype=torch.float32)
+
+        if apply_scale:
+            rot = rot * scale_factor
+
+        if random_crop and do_crop:
+            centers = torch.cat(
+                [
+                    torch.randint(
+                        patch_size[d] // 2,
+                        image.shape[d + 2] - patch_size[d] // 2 + 1,
+                        (1,),
+                        device=device,
+                    ).to(torch.float32)
+                    for d in range(ndim)
+                ]
+            )
+        else:
+            centers = torch.tensor(
+                [image.shape[d + 2] / 2.0 - 0.5 for d in range(ndim)],
+                device=device,
+                dtype=torch.float32,
+            )
+
+        s_m1 = torch.tensor(
+            [float(image.shape[d + 2] - 1) for d in range(ndim)],
+            device=device,
+            dtype=torch.float32,
+        )
+        p_m1 = torch.tensor(
+            [float(patch_size[d] - 1) for d in range(ndim)],
+            device=device,
+            dtype=torch.float32,
+        )
+
+        # Normalized affine mapping in (d=0, ..., ndim-1) order: v = A @ u + b
+        A = rot * (p_m1.unsqueeze(0) / s_m1.unsqueeze(1))
+        b = 2.0 * centers / s_m1 - 1.0
+
+        # Reverse axis order to (x, y) or (x, y, z) for F.affine_grid / F.grid_sample
+        perm = list(reversed(range(ndim)))
+        theta = torch.cat([A[perm][:, perm], b[perm].unsqueeze(1)], dim=1).to(dtype=dtype)
+        theta = theta.unsqueeze(0).expand(image.shape[0], -1, -1)
+        grid = F.affine_grid(
+            theta, (image.shape[0], image.shape[1], *patch_size), align_corners=True
+        )
+    else:
+        coords = torch_create_zero_centered_coordinate_matrix(patch_size).to(device, dtype)
         if ndim == 2:
             # Separable 2D blur
             noise = torch.randn(1, 1, *patch_size, device=device, dtype=dtype)
@@ -335,44 +395,44 @@ def torch_spatial(
                 noise = F.conv3d(noise, kernel, padding=padding, groups=ndim)
         coords += noise[0] * alpha
 
-    if apply_rot:
-        rot = torch.eye(ndim, device=device, dtype=dtype)
-        if ndim == 2:
-            rot = rot @ torch.from_numpy(Rz2D(z_rot)).to(device=device, dtype=dtype)
+        if apply_rot:
+            rot = torch.eye(ndim, device=device, dtype=dtype)
+            if ndim == 2:
+                rot = rot @ torch.from_numpy(Rz2D(z_rot)).to(device=device, dtype=dtype)
+            else:
+                if torch.rand(1) < p_rot_per_axis:
+                    rot = rot @ torch.from_numpy(Rx(x_rot)).to(device=device, dtype=dtype)
+                if torch.rand(1) < p_rot_per_axis:
+                    rot = rot @ torch.from_numpy(Ry(y_rot)).to(device=device, dtype=dtype)
+                if torch.rand(1) < p_rot_per_axis:
+                    rot = rot @ torch.from_numpy(Rz(z_rot)).to(device=device, dtype=dtype)
+            coords = (rot @ coords.view(ndim, -1)).view_as(coords)
+
+        if apply_scale:
+            coords *= scale_factor
+
+        if random_crop and do_crop:
+            for d in range(ndim):
+                lo = patch_size[d] // 2
+                hi = image.shape[d + 2] - patch_size[d] // 2 + 1
+                coords[d] += torch.randint(lo, hi, (1,), device=device)
         else:
-            if torch.rand(1) < p_rot_per_axis:
-                rot = rot @ torch.from_numpy(Rx(x_rot)).to(device=device, dtype=dtype)
-            if torch.rand(1) < p_rot_per_axis:
-                rot = rot @ torch.from_numpy(Ry(y_rot)).to(device=device, dtype=dtype)
-            if torch.rand(1) < p_rot_per_axis:
-                rot = rot @ torch.from_numpy(Rz(z_rot)).to(device=device, dtype=dtype)
-        coords = (rot @ coords.view(ndim, -1)).view_as(coords)
+            for d in range(ndim):
+                coords[d] += image.shape[d + 2] / 2 - 0.5
 
-    if apply_scale:
-        coords *= scale_factor
-
-    if random_crop and do_crop:
         for d in range(ndim):
-            lo = patch_size[d] // 2
-            hi = image.shape[d + 2] - patch_size[d] // 2 + 1
-            coords[d] += torch.randint(lo, hi, (1,), device=device)
-    else:
-        for d in range(ndim):
-            coords[d] += image.shape[d + 2] / 2 - 0.5
+            coords[d] = 2 * coords[d] / (image.shape[d + 2] - 1) - 1
 
-    for d in range(ndim):
-        coords[d] = 2 * coords[d] / (image.shape[d + 2] - 1) - 1
+        # Swap axes to (x, y) or (x, y, z) order for grid_sample (torch does not default to numpy indexing here)
+        grid = coords.permute(*range(1, ndim + 1), 0)
+        grid = torch.stack([grid] * image.shape[0], dim=0)
 
-    # Swap axes to (x, y) or (x, y, z) order for grid_sample (torch does not default to numpy indexing here)
-    grid = coords.permute(*range(1, ndim + 1), 0)
-    grid = torch.stack([grid] * image.shape[0], dim=0)
-
-    if ndim == 2:
-        grid = grid[..., [1, 0]]
-    elif ndim == 3:
-        grid = grid[..., [2, 1, 0]]
-    else:
-        raise ValueError("Only 2D and 3D supported")
+        if ndim == 2:
+            grid = grid[..., [1, 0]]
+        elif ndim == 3:
+            grid = grid[..., [2, 1, 0]]
+        else:
+            raise ValueError("Only 2D and 3D supported")
     grid_sample_args = {
         "mode": interpolation_mode,
         "padding_mode": "zeros",

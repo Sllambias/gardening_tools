@@ -1,6 +1,8 @@
-import torch
 from gardening_tools.modules.transforms.BaseTransform import BaseTransform
-from gardening_tools.functional.transforms.masking import torch_mask_all_channels
+from gardening_tools.functional.transforms.masking import (
+    torch_mask_all_channels,
+    torch_mask_batched,
+)
 
 
 class Torch_Mask(BaseTransform):
@@ -17,7 +19,7 @@ class Torch_Mask(BaseTransform):
         self.mask_key = mask_key
         self.pixel_value = pixel_value
         self.ratio = ratio
-        self.token_size = token_size
+        self.token_size = list(token_size)
         self.batched = batched
 
     @staticmethod
@@ -42,11 +44,12 @@ class Torch_Mask(BaseTransform):
             data_dict[self.data_key] = image
             data_dict[self.mask_key] = mask
         else:
-            data_dict[self.mask_key] = torch.empty_like(
-                data_dict[self.data_key], dtype=torch.bool
+            image, mask = torch_mask_batched(
+                image=data_dict[self.data_key],
+                pixel_value=self.pixel_value,
+                ratio=self.ratio,
+                token_size=self.token_size,
             )
-            for b in range(data_dict[self.data_key].shape[0]):
-                image, mask = self.__mask__(data_dict[self.data_key][b])
-                data_dict[self.data_key][b] = image
-                data_dict[self.mask_key][b] = mask
+            data_dict[self.data_key] = image
+            data_dict[self.mask_key] = mask
         return data_dict
