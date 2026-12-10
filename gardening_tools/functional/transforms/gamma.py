@@ -112,6 +112,8 @@ def torch_gamma(
         if clip_to_input_range:
             image = torch.clamp(image, min=img_min, max=img_max)
 
+    if invert_image:
+        image = -image
     return image
 
 
@@ -170,9 +172,13 @@ def torch_gamma_batched(
         work.sub_(img_min).div_(denom).clamp_min_(0.0).pow_(gamma).mul_(scale).add_(img_min)
         if clip_to_input_range:
             work.clamp_(min=img_min, max=img_max)
+        if invert_mask is not None:
+            work.mul_(sign)
         return work
 
     out = torch.pow(((work - img_min) / denom).clamp_min(0.0), gamma) * scale + img_min
     if clip_to_input_range:
         out = torch.clamp(out, min=img_min, max=img_max)
+    if invert_mask is not None:
+        out = out * sign
     return out

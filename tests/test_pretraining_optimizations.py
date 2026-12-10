@@ -494,8 +494,9 @@ def test_batched_intensity_transforms_contracts(device, dtype, shape, clip):
         assert out.dtype == dtype
         assert out.device == x.device
         assert torch.isfinite(out).all()
-        if clip and not isinstance(tform, Torch_Gamma):
-            # Gamma can invert image before clipping
+        # Gamma with per_channel=False clips to the whole sample's range, not each channel's.
+        clips_per_sample = isinstance(tform, Torch_Gamma) and not tform.per_channel
+        if clip and not clips_per_sample:
             dims = tuple(range(2, x.ndim))
             assert (out >= x.amin(dim=dims, keepdim=True) - 1e-2).all()
             assert (out <= x.amax(dim=dims, keepdim=True) + 1e-2).all()
@@ -505,6 +506,185 @@ def test_batched_intensity_transforms_contracts(device, dtype, shape, clip):
     assert not nc.is_contiguous()
     out_nc = Torch_BiasField(p_per_channel=1.0, clip_to_input_range=clip, batched=True)({"image": nc.clone()})["image"]
     assert out_nc.shape == nc.shape and out_nc.dtype == dtype
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("shape", [(4, 2, 24, 24), (3, 2, 16, 16, 16)])
+@pytest.mark.parametrize("per_channel", [True, False])
+@pytest.mark.parametrize("batched", [True, False])
+def test_gamma_inversion_is_undone(device, shape, per_channel, batched):
+    # With gamma fixed at 1 the transform is the identity, inverted or not.
+    x = torch.rand(shape, device=device) + 1.0
+    tform = Torch_Gamma(
+        p_all_channel=1.0,
+        p_invert_image=1.0,
+        gamma_range=(1.0, 1.0),
+        per_channel=per_channel,
+        batched=batched,
+    )
+    out = tform({"image": x.clone()})["image"]
+    assert torch.allclose(out, x, atol=1e-5)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("spatial", [(24, 28), (12, 14, 16)])
+@pytest.mark.parametrize("clip", [False, True])
+def test_batched_vs_per_sample_numerical_equivalence(device, spatial, clip, monkeypatch):
+    """Replay identical random draws through batched and per-sample paths to verify numerical equivalence."""
+    from gardening_tools.functional.transforms.bias_field import (
+        torch_bias_field,
+        torch_bias_field_batched,
+    )
+    from gardening_tools.functional.transforms.blur import (
+        torch_blur,
+        torch_blur_grouped,
+    )
+    from gardening_tools.functional.transforms.gamma import (
+        torch_gamma,
+        torch_gamma_batched,
+    )
+    from gardening_tools.functional.transforms.noise import (
+        torch_additive_noise,
+        torch_additive_noise_batched,
+        torch_multiplicative_noise,
+        torch_multiplicative_noise_batched,
+    )
+    from gardening_tools.modules.transforms.motion_ghosting import (
+        _torch_motion_ghosting_batched,
+    )
+    from gardening_tools.modules.transforms.ringing import (
+        _torch_gibbs_ringing_batched_axis,
+    )
+
+    torch.manual_seed(123)
+    K, C = 4, 2
+    ndim = len(spatial)
+    x_4d = torch.randn((K, *spatial), device=device, dtype=torch.float32)
+    x_5d = torch.randn((K, C, *spatial), device=device, dtype=torch.float32)
+
+    # 1. Gamma (deterministic gamma > 1 and gamma < 1 via fixed draws, mixed invert_mask)
+    import gardening_tools.functional.transforms.gamma as gamma_mod
+
+    invert_mask = [True, False, True, False]
+    for per_channel in (True, False):
+        for g in (0.7, 1.65):
+            # When lo < 1.0, gamma splits around 1.0 randomly; fix the sampled gamma tensor/scalar
+            # so both batched and per-sample paths receive the exact same gamma value.
+            monkeypatch.setattr(
+                gamma_mod,
+                "_sample_gamma_values",
+                lambda gr, shape, dev, dt, _g=g: torch.full(shape, _g, device=dev, dtype=dt),
+            )
+            monkeypatch.setattr(np.random, "uniform", lambda a=0.0, b=1.0, _g=g: _g)
+            for inplace in (False, True):
+                out_b = torch_gamma_batched(
+                    x_5d.clone(),
+                    gamma_range=(g, g),
+                    invert_mask=invert_mask,
+                    per_channel=per_channel,
+                    clip_to_input_range=clip,
+                    inplace=inplace,
+                )
+                ref = torch.stack(
+                    [
+                        torch_gamma(
+                            x_5d[i].clone(),
+                            gamma_range=(g, g),
+                            invert_image=invert_mask[i],
+                            per_channel=per_channel,
+                            clip_to_input_range=clip,
+                        )
+                        for i in range(K)
+                    ],
+                    dim=0,
+                )
+                assert torch.allclose(out_b, ref, atol=1e-6, rtol=1e-6)
+        monkeypatch.undo()
+
+    # 2. Blur (all sigmas share kernel_size=5 since round(3*s) == 2)
+    sigmas = [0.60, 0.65, 0.72, 0.80]
+    ksize = int(2 * round(3 * sigmas[0]) + 1)
+    assert all(int(2 * round(3 * s) + 1) == ksize for s in sigmas)
+    out_blur = torch_blur_grouped(x_4d.clone(), sigmas, kernel_size=ksize, clip_to_input_range=clip)
+    ref_blur = torch.stack(
+        [torch_blur(x_4d[i].clone(), sigmas[i], clip_to_input_range=clip) for i in range(K)],
+        dim=0,
+    )
+    assert torch.allclose(out_blur, ref_blur, atol=1e-5, rtol=1e-5)
+
+    # 3. Bias field (replay exact random centers)
+    centers = [
+        [int((i * 3 + d * 5) % spatial[d]) for i in range(K)]
+        for d in range(ndim)
+    ]
+    batched_iter = iter(
+        [torch.tensor(c, device=device, dtype=torch.long).unsqueeze(1) for c in centers]
+    )
+    monkeypatch.setattr(torch, "randint", lambda lo, hi, size, device=None: next(batched_iter))
+    out_bf = torch_bias_field_batched(x_4d.clone(), clip_to_input_range=clip, inplace=False)
+    batched_iter2 = iter(
+        [torch.tensor(c, device=device, dtype=torch.long).unsqueeze(1) for c in centers]
+    )
+    monkeypatch.setattr(torch, "randint", lambda lo, hi, size, device=None: next(batched_iter2))
+    out_bf_ip = torch_bias_field_batched(x_4d.clone(), clip_to_input_range=clip, inplace=True)
+
+    ref_bf_list = []
+    for i in range(K):
+        sample_iter = iter(
+            [torch.tensor([centers[d][i]], device=device, dtype=torch.long) for d in range(ndim)]
+        )
+        monkeypatch.setattr(torch, "randint", lambda lo, hi, size, device=None: next(sample_iter))
+        ref_bf_list.append(torch_bias_field(x_4d[i].clone(), clip_to_input_range=clip))
+    ref_bf = torch.stack(ref_bf_list, dim=0)
+    monkeypatch.undo()
+    assert torch.allclose(out_bf, ref_bf, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(out_bf_ip, ref_bf, atol=1e-6, rtol=1e-6)
+
+    # 4. Additive & multiplicative noise (replay exact randn draws and per-sample mean/sigma)
+    means_list = [-0.05, 0.0, 0.03, 0.08]
+    sigmas_list = [0.02, 0.05, 0.08, 0.12]
+    view_shape = (K,) + (1,) * ndim
+    means_t = torch.tensor(means_list, device=device, dtype=torch.float32).view(*view_shape)
+    sigmas_t = torch.tensor(sigmas_list, device=device, dtype=torch.float32).view(*view_shape)
+    fixed_noise = torch.randn_like(x_4d)
+
+    for batched_fn, single_fn in (
+        (torch_additive_noise_batched, torch_additive_noise),
+        (torch_multiplicative_noise_batched, torch_multiplicative_noise),
+    ):
+        for inplace in (False, True):
+            monkeypatch.setattr(torch, "randn_like", lambda t: fixed_noise.clone())
+            out_n = batched_fn(x_4d.clone(), means_t, sigmas_t, clip_to_input_range=clip, inplace=inplace)
+            ref_n = []
+            for i in range(K):
+                monkeypatch.setattr(torch, "randn_like", lambda t, _i=i: fixed_noise[_i].clone())
+                ref_n.append(single_fn(x_4d[i].clone(), means_list[i], sigmas_list[i], clip_to_input_range=clip))
+            monkeypatch.undo()
+            assert torch.allclose(out_n, torch.stack(ref_n, dim=0), atol=1e-6, rtol=1e-6)
+
+    # 5. Gibbs ringing & Motion ghosting batched helpers vs per-sample functional ops
+    cut_freqs = [6, 8, 10, 12]
+    for ax in range(ndim):
+        out_gr = _torch_gibbs_ringing_batched_axis(x_4d.clone(), cut_freqs, axis=ax, clip_to_input_range=clip)
+        ref_gr = torch.stack(
+            [
+                torch_gibbs_ringing(x_4d[i].clone(), num_sample=cut_freqs[i], mode="rect", axes=[ax], clip_to_input_range=clip)
+                for i in range(K)
+            ],
+            dim=0,
+        )
+        assert torch.allclose(out_gr, ref_gr, atol=1e-5, rtol=1e-5)
+
+        alphas = [0.85, 0.88, 0.91, 0.94]
+        out_mg = _torch_motion_ghosting_batched(x_4d.clone(), alphas, num_reps=3, axis=ax, clip_to_input_range=clip)
+        ref_mg = torch.stack(
+            [
+                torch_motion_ghosting(x_4d[i].clone(), alpha=alphas[i], num_reps=3, axis=ax, clip_to_input_range=clip)
+                for i in range(K)
+            ],
+            dim=0,
+        )
+        assert torch.allclose(out_mg, ref_mg, atol=1e-5, rtol=1e-5)
 
 
 # ---------------------------------------------------------------------------
