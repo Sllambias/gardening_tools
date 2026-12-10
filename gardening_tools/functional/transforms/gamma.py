@@ -88,7 +88,7 @@ def torch_gamma(
         img_range = img_max - img_min
 
         image = (
-            torch.pow(((image - img_min) / (img_range + epsilon)), gamma) * img_range
+            torch.pow(((image - img_min) / (img_range + epsilon)).clamp_min(0.0), gamma) * img_range
             + img_min
         )
 
@@ -104,7 +104,7 @@ def torch_gamma(
         img_range = img_max - img_min
 
         image = (
-            torch.pow(((image - img_min) / (img_range + epsilon)), gamma)
+            torch.pow(((image - img_min) / (img_range + epsilon)).clamp_min(0.0), gamma)
             * (img_range + epsilon)
             + img_min
         )
@@ -167,12 +167,12 @@ def torch_gamma_batched(
     scale = denom if per_channel else img_range
 
     if inplace:
-        work.sub_(img_min).div_(denom).pow_(gamma).mul_(scale).add_(img_min)
+        work.sub_(img_min).div_(denom).clamp_min_(0.0).pow_(gamma).mul_(scale).add_(img_min)
         if clip_to_input_range:
             work.clamp_(min=img_min, max=img_max)
         return work
 
-    out = torch.pow((work - img_min) / denom, gamma) * scale + img_min
+    out = torch.pow(((work - img_min) / denom).clamp_min(0.0), gamma) * scale + img_min
     if clip_to_input_range:
         out = torch.clamp(out, min=img_min, max=img_max)
     return out
