@@ -70,6 +70,7 @@ class Eva(nn.Module):
         self.num_features = self.embed_dim = embed_dim  # num_features for consistency with other models
         self.dynamic_img_size = dynamic_img_size
         self.grad_checkpointing = False
+        self.qkv_fused = qkv_fused
 
         self.num_prefix_tokens = num_reg_tokens
 
@@ -136,6 +137,49 @@ class Eva(nn.Module):
             trunc_normal_(self.pos_embed, std=0.02)
 
         self.fix_init_weight()
+        self._register_load_state_dict_pre_hook(self._convert_qkv_state_dict_hook)
+
+    def _convert_qkv_state_dict_hook(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        """Convert QKV attention keys transparently between unfused and fused layouts."""
+        for i in range(len(self.blocks)):
+            attn_prefix = f"{prefix}blocks.{i}.attn."
+            if self.qkv_fused:
+                q_w = f"{attn_prefix}q_proj.weight"
+                k_w = f"{attn_prefix}k_proj.weight"
+                v_w = f"{attn_prefix}v_proj.weight"
+                if q_w in state_dict and k_w in state_dict and v_w in state_dict:
+                    state_dict[f"{attn_prefix}qkv.weight"] = torch.cat(
+                        (state_dict.pop(q_w), state_dict.pop(k_w), state_dict.pop(v_w)),
+                        dim=0,
+                    )
+                    q_b = f"{attn_prefix}q_proj.bias"
+                    v_b = f"{attn_prefix}v_proj.bias"
+                    if q_b in state_dict:
+                        state_dict[f"{attn_prefix}q_bias"] = state_dict.pop(q_b)
+                    if v_b in state_dict:
+                        state_dict[f"{attn_prefix}v_bias"] = state_dict.pop(v_b)
+            else:
+                qkv_w = f"{attn_prefix}qkv.weight"
+                if qkv_w in state_dict:
+                    q, k, v = state_dict.pop(qkv_w).chunk(3, dim=0)
+                    state_dict[f"{attn_prefix}q_proj.weight"] = q
+                    state_dict[f"{attn_prefix}k_proj.weight"] = k
+                    state_dict[f"{attn_prefix}v_proj.weight"] = v
+                    q_b = f"{attn_prefix}q_bias"
+                    v_b = f"{attn_prefix}v_bias"
+                    if q_b in state_dict:
+                        state_dict[f"{attn_prefix}q_proj.bias"] = state_dict.pop(q_b)
+                    if v_b in state_dict:
+                        state_dict[f"{attn_prefix}v_proj.bias"] = state_dict.pop(v_b)
 
     def fix_init_weight(self):
         def rescale(param, layer_id):

@@ -1,6 +1,12 @@
-from gardening_tools.modules.transforms.BaseTransform import BaseTransform
-from gardening_tools.functional.transforms.gamma import numpy_gamma, torch_gamma
 import numpy as np
+import torch
+
+from gardening_tools.functional.transforms.gamma import (
+    numpy_gamma,
+    torch_gamma,
+    torch_gamma_batched,
+)
+from gardening_tools.modules.transforms.BaseTransform import BaseTransform
 
 
 class Numpy_Gamma(BaseTransform):
@@ -37,7 +43,7 @@ class Numpy_Gamma(BaseTransform):
             image,
             gamma_range,
             invert_image,
-            per_channel,
+            per_channel=per_channel,
             clip_to_input_range=self.clip_to_input_range,
         )
 
@@ -86,28 +92,75 @@ class Torch_Gamma(BaseTransform):
             image,
             gamma_range,
             invert_image,
-            per_channel,
+            per_channel=per_channel,
             clip_to_input_range=self.clip_to_input_range,
         )
 
     def __call__(self, data_dict):
+        if self.p_all_channel <= 0.0:
+            return data_dict
+
+        data = data_dict[self.data_key]
         if not self.batched:
             if np.random.uniform() < self.p_all_channel:
                 do_invert = self.get_params(self.p_invert_image)
                 data_dict[self.data_key] = self.__gamma__(
-                    data_dict[self.data_key],
+                    data,
                     self.gamma_range,
                     do_invert,
                     per_channel=self.per_channel,
                 )
         else:
-            for b in range(data_dict[self.data_key].shape[0]):
-                if np.random.uniform() < self.p_all_channel:
-                    do_invert = self.get_params(self.p_invert_image)
-                    data_dict[self.data_key][b] = self.__gamma__(
-                        data_dict[self.data_key][b],
-                        self.gamma_range,
-                        do_invert,
+            B = data.shape[0]
+            sel = np.flatnonzero(np.random.uniform(size=B) < self.p_all_channel)
+            if len(sel) == 0:
+                return data_dict
+
+            invert_flags = np.random.uniform(size=len(sel)) < self.p_invert_image
+            sample_elems = int(np.prod(data.shape[1:]))
+            max_chunk = max(1, 16_777_216 // max(1, sample_elems))
+
+            if len(sel) == B:
+                for start in range(0, B, max_chunk):
+                    end = min(B, start + max_chunk)
+                    inv_chunk = invert_flags[start:end]
+                    torch_gamma_batched(
+                        data[start:end],
+                        gamma_range=self.gamma_range,
+                        invert_mask=inv_chunk if inv_chunk.any() else None,
                         per_channel=self.per_channel,
+                        clip_to_input_range=self.clip_to_input_range,
+                        inplace=True,
                     )
+            else:
+                for start in range(0, len(sel), max_chunk):
+                    chunk = sel[start : start + max_chunk]
+                    inv_chunk = invert_flags[start : start + max_chunk]
+                    if len(chunk) == 1:
+                        b0 = int(chunk[0])
+                        data[b0] = self.__gamma__(
+                            data[b0],
+                            self.gamma_range,
+                            bool(inv_chunk[0]),
+                            per_channel=self.per_channel,
+                        )
+                    else:
+                        if data.device.type == "cuda":
+                            idx_t = (
+                                torch.as_tensor(chunk, dtype=torch.long)
+                                .pin_memory()
+                                .to(device=data.device, non_blocking=True)
+                            )
+                        else:
+                            idx_t = torch.as_tensor(chunk, device=data.device, dtype=torch.long)
+                        sub = data.index_select(0, idx_t)
+                        torch_gamma_batched(
+                            sub,
+                            gamma_range=self.gamma_range,
+                            invert_mask=inv_chunk if inv_chunk.any() else None,
+                            per_channel=self.per_channel,
+                            clip_to_input_range=self.clip_to_input_range,
+                            inplace=True,
+                        )
+                        data.index_copy_(0, idx_t, sub)
         return data_dict

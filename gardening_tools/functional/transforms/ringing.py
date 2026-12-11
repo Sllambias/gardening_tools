@@ -4,7 +4,7 @@ import torch
 
 def numpy_gibbs_ringing(image, num_sample, axis, clip_to_input_range: bool = False):
     img_min = image.min()
-    img_max = image.max()
+    img_max = image.max() if clip_to_input_range else None
     m = min(0, img_min)
     image += abs(m)
     if len(image.shape) == 3:
@@ -64,43 +64,56 @@ def torch_gibbs_ringing(
             "Invalid axes for mode 'rect'"
         )
 
-    img_min = image.min()
-    img_max = image.max()
-    offset = -img_min if img_min < 0 else 0
-    image = image + offset
+    orig_dtype = image.dtype
+    if orig_dtype == torch.bfloat16:
+        image = image.float()
 
+    img_min = image.min()
+    img_max = image.max() if clip_to_input_range else None
+    offset = torch.clamp_max(img_min, 0).neg()
+    shifted = image + offset
+
+    fft_dims = tuple(range(image.ndim))
     kspace = torch.fft.fftshift(
-        torch.fft.fftn(image, dim=list(range(image.ndim))), dim=list(range(image.ndim))
+        torch.fft.fftn(shifted, dim=fft_dims), dim=fft_dims
     )
 
     shape = image.shape
     center = [s // 2 for s in shape]
 
     if mode == "rect":
-        mask = torch.ones_like(kspace, dtype=torch.bool)
-        for axis in axes:
-            c = center[axis]
-            half = num_sample // 2
-            slc = [slice(None)] * image.ndim
-            for i in range(shape[axis]):
-                if not (c - half <= i < c + half):
-                    slc[axis] = slice(i, i + 1)
-                    mask[tuple(slc)] = False
-        kspace[~mask] = 0
+        half = num_sample // 2
+        if half <= 0:
+            kspace.zero_()
+        else:
+            for axis in axes:
+                c = center[axis]
+                lo = max(0, c - half)
+                hi = min(shape[axis], c + half)
+                if lo > 0:
+                    slc = [slice(None)] * image.ndim
+                    slc[axis] = slice(0, lo)
+                    kspace[tuple(slc)] = 0
+                if hi < shape[axis]:
+                    slc = [slice(None)] * image.ndim
+                    slc[axis] = slice(hi, None)
+                    kspace[tuple(slc)] = 0
     elif mode == "radial":
-        coords = torch.meshgrid(
-            [torch.arange(s, device=image.device) - c for s, c in zip(shape, center)],
-            indexing="ij",
-        )
-        dist = torch.sqrt(sum((g.float() ** 2 for g in coords)))
-        mask = dist <= num_sample
-        kspace[~mask] = 0
+        dist_sq = None
+        for ax, (s, c) in enumerate(zip(shape, center)):
+            coord = (torch.arange(s, device=image.device, dtype=torch.float32) - c) ** 2
+            view_shape = [1] * image.ndim
+            view_shape[ax] = s
+            term = coord.view(*view_shape)
+            dist_sq = term if dist_sq is None else dist_sq + term
+        mask = dist_sq.sqrt_() <= num_sample
+        kspace.mul_(mask)
     else:
         raise ValueError(f"Unsupported mode: {mode}")
 
     result = torch.fft.ifftn(
-        torch.fft.ifftshift(kspace, dim=list(range(image.ndim))),
-        dim=list(range(image.ndim)),
+        torch.fft.ifftshift(kspace, dim=fft_dims),
+        dim=fft_dims,
     )
     result = result.abs()
 
@@ -108,4 +121,6 @@ def torch_gibbs_ringing(
     if clip_to_input_range:
         result = torch.clamp(result, min=img_min, max=img_max)
 
+    if orig_dtype == torch.bfloat16:
+        result = result.to(dtype=orig_dtype)
     return result

@@ -41,6 +41,7 @@ class Primus(BaseNet):
         rope_kwargs=None,
         init_values=None,
         scale_attn_inner=False,
+        qkv_fused: bool = False,
     ):
         """
         Architecture as proposed in the Primus paper (https://arxiv.org/pdf/2503.01835)
@@ -83,6 +84,7 @@ class Primus(BaseNet):
             rope_kwargs=rope_kwargs,
             init_values=init_values,
             scale_attn_inner=scale_attn_inner,
+            qkv_fused=qkv_fused,
         )
         # self.mask_token =
         self.mask_token: torch.Tensor
@@ -110,29 +112,18 @@ class Primus(BaseNet):
             return x, None
         B, num_kept, C = x.shape
         device = x.device
+        idx = keep_indices.long()
 
-        # Create mask tokens for missing patches
-        num_masked = num_patches - num_kept
-        mask_tokens = self.mask_token.repeat(B, num_masked, 1)
+        # Initialize with mask tokens in x.dtype to avoid FP32 upcast under bf16-mixed
+        restored = (
+            self.mask_token.to(dtype=x.dtype, device=device)
+            .expand(B, num_patches, C)
+            .clone()
+        )
+        restored.scatter_(1, idx.unsqueeze(-1).expand(-1, -1, C), x)
 
-        # Prepare an empty tensor for the restored sequence
-        restored = torch.zeros(B, num_patches, C, device=device)
         restored_mask = torch.zeros(B, num_patches, dtype=torch.bool, device=device)
-
-        # Assign the kept patches and mask tokens in the correct positions
-        for i in range(B):
-            kept_pos = keep_indices[i]
-            # masked_pos_prior = torch.tensor([j for j in range(num_patches) if j not in kept_pos], device=device)
-            # replacement of list comprehension
-            # kept_pos_tensor = torch.tensor(kept_pos, device=device)  # Ensure kept_pos is a tensor
-            all_indices = torch.arange(num_patches, device=device)  # Create tensor of all indices
-            mask = torch.ones(num_patches, device=device, dtype=torch.bool)  # Start with all True
-            mask[kept_pos] = False  # Set kept positions to False
-            masked_pos = all_indices[mask]  # Extract indices not in kept_pos
-
-            restored[i, kept_pos] = x[i]
-            restored[i, masked_pos] = mask_tokens[i, : len(masked_pos)]
-            restored_mask[i, kept_pos] = True
+        restored_mask.scatter_(1, idx, True)
 
         return (restored, restored_mask)
 
