@@ -4,7 +4,7 @@ import torch
 
 def numpy_motion_ghosting(image, alpha, num_reps, axis, clip_to_input_range):
     img_min = image.min()
-    img_max = image.max()
+    img_max = image.max() if clip_to_input_range else None
     m = min(0, img_min)
     image += abs(m)
     if len(image.shape) == 3:
@@ -45,36 +45,42 @@ def torch_motion_ghosting(
     axis: int,
     clip_to_input_range: bool = False,
 ) -> torch.Tensor:
+    orig_dtype = image.dtype
+    if orig_dtype == torch.bfloat16:
+        image = image.float()
+
     img_min = image.min()
-    img_max = image.max()
-    m = min(0, img_min.item())
-    image = image + abs(m)
+    img_max = image.max() if clip_to_input_range else None
+    offset = torch.clamp_max(img_min, 0).neg()
+    image = image + offset
 
     if image.ndim == 3:
-        image = torch.fft.fftn(image, dim=[0, 1, 2])
+        image = torch.fft.fftn(image, dim=(0, 1, 2))
 
         if axis == 0:
-            image[0:-1:num_reps, :, :] = alpha * image[0:-1:num_reps, :, :]
+            image[0:-1:num_reps, :, :].mul_(alpha)
         elif axis == 1:
-            image[:, 0:-1:num_reps, :] = alpha * image[:, 0:-1:num_reps, :]
+            image[:, 0:-1:num_reps, :].mul_(alpha)
         else:
-            image[:, :, 0:-1:num_reps] = alpha * image[:, :, 0:-1:num_reps]
+            image[:, :, 0:-1:num_reps].mul_(alpha)
 
-        image = torch.abs(torch.fft.ifftn(image, dim=[0, 1, 2]))
+        image = torch.abs(torch.fft.ifftn(image, dim=(0, 1, 2)))
 
     elif image.ndim == 2:
-        image = torch.fft.fftn(image, dim=[0, 1])
+        image = torch.fft.fftn(image, dim=(0, 1))
 
         if axis == 0:
-            image[0:-1:num_reps, :] = alpha * image[0:-1:num_reps, :]
+            image[0:-1:num_reps, :].mul_(alpha)
         else:
-            image[:, 0:-1:num_reps] = alpha * image[:, 0:-1:num_reps]
+            image[:, 0:-1:num_reps].mul_(alpha)
 
-        image = torch.abs(torch.fft.ifftn(image, dim=[0, 1]))
+        image = torch.abs(torch.fft.ifftn(image, dim=(0, 1)))
 
-    image = image - abs(m)
+    image = image - offset
 
     if clip_to_input_range:
         image = torch.clamp(image, min=img_min, max=img_max)
 
+    if orig_dtype == torch.bfloat16:
+        image = image.to(dtype=orig_dtype)
     return image

@@ -77,8 +77,9 @@ def torch_resize(
     torch.Tensor
         The resized image as float.
     """
-    img_min = image.min()
-    img_max = image.max()
+    if clip_to_input_range:
+        img_min = image.min()
+        img_max = image.max()
 
     image = image.float()
 
@@ -107,7 +108,11 @@ def torch_resize(
         raise ValueError("Image must be 3D or 4D.")
 
     if clip_to_input_range:
-        result = result.clamp(min=img_min.item(), max=img_max.item())
+        result = torch.clamp(
+            result,
+            min=img_min.to(dtype=result.dtype),
+            max=img_max.to(dtype=result.dtype),
+        )
 
     return result
 
@@ -160,8 +165,9 @@ def resize_3D_separable(
 
 
 def numpy_simulate_lowres(image, target_shape, clip_to_input_range):
-    img_min = image.min()
-    img_max = image.max()
+    if clip_to_input_range:
+        img_min = image.min()
+        img_max = image.max()
     shape = image.shape
     downsampled = resize(
         image.astype(float),
@@ -182,8 +188,9 @@ def torch_simulate_lowres(
     clip_to_input_range: bool,
 ) -> torch.Tensor:
     original_shape = image.shape
-    img_min = image.min()
-    img_max = image.max()
+    if clip_to_input_range:
+        img_min = image.min()
+        img_max = image.max()
 
     image = image.float()
     if image.ndim == 2:
@@ -204,6 +211,10 @@ def torch_simulate_lowres(
     result = upsampled.squeeze(0).squeeze(0)
 
     if clip_to_input_range:
-        result = result.clamp(min=img_min.item(), max=img_max.item())
+        result = torch.clamp(
+            result,
+            min=img_min.to(dtype=result.dtype),
+            max=img_max.to(dtype=result.dtype),
+        )
 
     return result
